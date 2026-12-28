@@ -26,8 +26,10 @@ package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.sql.InsertMethod;
@@ -185,6 +187,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // The flag is restored even when getCursor() throws, as it does for a plan whose view
             // was redefined since it compiled. The caller recompiles and retries on this context,
             // and every statement after it would otherwise run against the simple circuit breaker.
+            final long initialSeqTxn = writer.getLastSeqTxn();
+            final long initialTxn = writer instanceof TableWriter tw ? tw.getTxn() : -1L;
             try (RecordCursor cursor = factory.getCursor(executionContext)) {
                 try {
                     if (timestampIndex == -1) {
@@ -213,12 +217,24 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         // Writer is distressed, exception already logged, the pool will handle it when writer is returned
                         LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
                     }
+                    if (e instanceof EntryUnavailableException eue && hasCommittedBatch(writer, initialSeqTxn, initialTxn)) {
+                        // At least one batch has already committed; retrying from the start in
+                        // JsonQueryProcessor would insert those rows a second time.
+                        throw CairoException.nonCritical().put(eue.getFlyweightMessage());
+                    }
                     throw e;
                 }
             } finally {
                 executionContext.setUseSimpleCircuitBreaker(false);
             }
             return rowCount;
+        }
+
+        private static boolean hasCommittedBatch(TableWriterAPI writer, long initialSeqTxn, long initialTxn) {
+            if (writer.getLastSeqTxn() != initialSeqTxn) {
+                return true;
+            }
+            return writer instanceof TableWriter tw && tw.getTxn() != initialTxn;
         }
 
         @Override

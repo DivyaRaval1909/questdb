@@ -24,10 +24,20 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Os;
 import io.questdb.test.AbstractCairoTest;
@@ -261,6 +271,69 @@ public class InsertAsSelectTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEntryUnavailableAfterCommittedBatchIsNotRetryable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dst (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO src SELECT timestamp_sequence(0, 1_000_000L), x::int FROM long_sequence(5)");
+            drainWalQueue();
+
+            final TableToken dstToken = engine.verifyTableName("dst");
+            final long metaVersion;
+            try (var reader = getReader(dstToken)) {
+                metaVersion = reader.getMetadataVersion();
+            }
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                CompiledQuery cq = compiler.compile("SELECT ts, v FROM src", sqlExecutionContext);
+                try (RecordCursorFactory baseFactory = cq.getRecordCursorFactory()) {
+                    final RecordToRowCopier copier = (ctx, src, dst) -> dst.putInt(1, src.getInt(1));
+
+                    // Fail on row 1 (before any batch commits): EntryUnavailableException is preserved for retry.
+                    try (InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
+                            engine,
+                            dstToken,
+                            new FailingCursorFactory(baseFactory, 1),
+                            copier,
+                            metaVersion,
+                            0,
+                            2,
+                            0
+                    )) {
+                        try {
+                            op.execute(sqlExecutionContext);
+                            Assert.fail("Expected EntryUnavailableException");
+                        } catch (EntryUnavailableException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "test busy");
+                        }
+                    }
+
+                    // Fail on row 4 (after batch of 2 rows has committed): must NOT throw EntryUnavailableException.
+                    try (InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
+                            engine,
+                            dstToken,
+                            new FailingCursorFactory(baseFactory, 4),
+                            copier,
+                            metaVersion,
+                            0,
+                            2,
+                            0
+                    )) {
+                        try {
+                            op.execute(sqlExecutionContext);
+                            Assert.fail("Expected CairoException");
+                        } catch (EntryUnavailableException e) {
+                            Assert.fail("Should not throw EntryUnavailableException after a batch has committed");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "test busy");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSelectAsInsertManyColumns() throws Exception {
         createTableManyCols("main");
         createTableManyCols("temp");
@@ -286,5 +359,77 @@ public class InsertAsSelectTest extends AbstractCairoTest {
             tm.col("a" + i, ColumnType.INT);
         }
         createTable(tm);
+    }
+
+    private static final class FailingCursorFactory implements RecordCursorFactory {
+        private final RecordCursorFactory delegate;
+        private final int failOnRow;
+
+        private FailingCursorFactory(RecordCursorFactory delegate, int failOnRow) {
+            this.delegate = delegate;
+            this.failOnRow = failOnRow;
+        }
+
+        @Override
+        public void close() {
+            // delegate is owned and closed by caller
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws io.questdb.griffin.SqlException {
+            final RecordCursor inner = delegate.getCursor(executionContext);
+            return new RecordCursor() {
+                private int seen;
+
+                @Override
+                public void close() {
+                    inner.close();
+                }
+
+                @Override
+                public Record getRecord() {
+                    return inner.getRecord();
+                }
+
+                @Override
+                public Record getRecordB() {
+                    return inner.getRecordB();
+                }
+
+                @Override
+                public boolean hasNext() {
+                    if (++seen == failOnRow) {
+                        throw EntryUnavailableException.instance("test busy");
+                    }
+                    return inner.hasNext();
+                }
+
+                @Override
+                public void recordAt(Record record, long atRowId) {
+                    inner.recordAt(record, atRowId);
+                }
+
+                @Override
+                public long size() {
+                    return inner.size();
+                }
+
+                @Override
+                public void toTop() {
+                    seen = 0;
+                    inner.toTop();
+                }
+            };
+        }
+
+        @Override
+        public RecordMetadata getMetadata() {
+            return delegate.getMetadata();
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return delegate.recordCursorSupportsRandomAccess();
+        }
     }
 }
